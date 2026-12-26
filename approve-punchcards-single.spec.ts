@@ -48,7 +48,7 @@ async function handleAnnouncementIfPresent(page: import('@playwright/test').Page
 test.describe('Punch Card Approval Automation', () => {
   test('login and approve all pending punch cards for Heather', async ({ page }) => {
     // Set a longer timeout for this test (10 minutes for many entries)
-    test.setTimeout(600000); // 10 minutes
+    test.setTimeout(30 * 60 * 1000); // 30 minutes
     const username = process.env.ACUMEN_EMPLOYER_USERNAME;
     const password = process.env.ACUMEN_EMPLOYER_PASSWORD;
 
@@ -64,6 +64,18 @@ test.describe('Punch Card Approval Automation', () => {
     await page.getByPlaceholder('Username').fill(username);
     await page.getByPlaceholder('Password/ Pin').fill(password);
     await page.getByRole('button', { name: 'Sign In' }).click();
+
+    // If this user is already signed in elsewhere (e.g. a browser tab), Acumen asks
+    // whether to terminate the other session. Continue so the automation can proceed.
+    const multiLogin = page.getByRole('dialog', { name: /Multiple Logins/ });
+    const urlOrDialog = await Promise.race([
+      page.waitForURL(/.*\/Mobile\/MobileHome(?!\/Login)/, { timeout: 15000 }).then(() => 'url'),
+      multiLogin.waitFor({ state: 'visible', timeout: 15000 }).then(() => 'dialog'),
+    ]).catch(() => 'timeout');
+    if (urlOrDialog === 'dialog') {
+      console.log('⚠ Another session for this user was active; terminating it and continuing');
+      await multiLogin.getByRole('button', { name: 'Continue' }).click();
+    }
 
     // Wait for successful login
     await page.waitForURL(/.*\/Mobile\/MobileHome/, { timeout: 10000 });
@@ -86,88 +98,90 @@ test.describe('Punch Card Approval Automation', () => {
     await page.waitForTimeout(500); // Brief pause for list to load
     console.log('✓ Navigated to Pending Entries');
 
-    // Step 3: Get count of pending entries
-    const pendingEntriesHeader = await page.textContent('h1, h2, .page-title, [class*="title"]').catch(() => '');
-    console.log(`Page header: ${pendingEntriesHeader}`);
+    // Step 3: Read the pending list. The mobile list only renders ~30 entries at a
+    // time, so we keep re-reading it until nothing approvable is left.
+    const PENDING_URL = 'https://acumen.dcisoftware.com/Mobile/Entry/PendingEntries';
+    type Entry = { href: string; text: string };
+    const readList = async (): Promise<{ total: string; entries: Entry[] }> => {
+      const header = (await page.textContent('h1, h2, .page-title, [class*="title"]').catch(() => '')) || '';
+      const total = header.match(/\((\d+)\)/)?.[1] ?? '?';
+      const entries = await page.locator('#entriesDiv a').evaluateAll(els => els.map(e => ({
+        href: e.getAttribute('href') || '',
+        text: (e.textContent || '').replace(/\s+/g, ' ').trim(),
+      })));
+      return { total, entries };
+    };
 
-    // Find all pending entry links within the entries div
-    const entriesDiv = page.locator('#entriesDiv');
-    const entryLinks = entriesDiv.locator('a');
-    const entryCount = await entryLinks.count();
-    console.log(`\nFound ${entryCount} pending entries`);
+    // SKIP_DATES="Nov 26, 2026;Nov 27, 2026" leaves entries for those service dates pending
+    const skipDates = (process.env.SKIP_DATES || '').split(';').map(d => d.trim()).filter(Boolean);
+    const isSkipped = (e: Entry) => skipDates.some(d => e.text.startsWith(d));
 
-    if (entryCount === 0) {
+    let { total, entries } = await readList();
+    console.log(`\nPending entries: ${total} total (${entries.length} shown on this page)`);
+    if (skipDates.length) console.log(`Skipping service dates: ${skipDates.join(' | ')}`);
+
+    if (entries.length === 0) {
       console.log('✓ No pending entries to approve!');
       return;
     }
 
-    // Step 4: Approve each entry one by one
-    let approvedCount = 0;
-
-    // We need to loop and always click the first entry since the list updates after each approval
-    for (let i = 0; i < entryCount; i++) {
-      console.log(`\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
-      console.log(`Processing entry ${i + 1} of ${entryCount}...`);
-
-      // Wait a moment for the list to update
-      await page.waitForTimeout(1000);
-
-      // Find the first pending entry link in the entries div
-      const firstEntry = page.locator('#entriesDiv a').first();
-
-      // Check if entry exists
-      const isVisible = await firstEntry.isVisible().catch(() => false);
-      if (!isVisible) {
-        console.log('⚠ No more pending entries found');
-        break;
-      }
-
-      // Get the entry details before clicking
-      const entryText = await firstEntry.textContent();
-      console.log(`Entry: ${entryText?.substring(0, 100).trim()}...`);
-
-      // Click on the entry to view details
-      await firstEntry.click();
-
-      // Wait for the detail page to load (use 'load' instead of 'networkidle' to avoid timeout)
-      await page.waitForLoadState('load');
-      await page.waitForTimeout(500); // Brief pause for page to settle
-
-      // Click the Approve button
-      console.log('  → Clicking Approve button...');
-      await page.locator('#btnApprovePunch').click();
-
-      // Wait for confirmation dialog
-      await page.waitForTimeout(500);
-
-      // Click Yes on the confirmation dialog
-      console.log('  → Confirming approval...');
-      await page.locator('#btnSubmitApprove').click();
-
-      // Wait for the approval to process
-      await page.waitForTimeout(1000); // Wait for approval to process
-
-      // Verify approval was successful by checking for "Approved" status
-      const approvedStatus = await page.locator('text="Approved"').isVisible().catch(() => false);
-      if (approvedStatus) {
-        console.log('  ✓ Entry approved successfully!');
-        approvedCount++;
-      } else {
-        console.log('  ⚠ Warning: Could not confirm approval status');
-      }
-
-      // Navigate back to pending entries via hamburger menu
-      console.log('  → Returning to pending entries list...');
-      await page.locator('#menu-button').click();
-      await page.waitForTimeout(500); // Wait for menu animation
-      await page.locator('a[href="/Mobile/Entry/PendingEntries"]').click();
-      await page.waitForLoadState('load');
-      await page.waitForTimeout(500); // Brief pause for list to update
+    // DRY_RUN=1: list the pending entries and exit without approving anything
+    if (process.env.DRY_RUN) {
+      console.log('\nDRY RUN: nothing will be approved. Pending entries:');
+      entries.forEach((l, i) => console.log(`  ${String(i + 1).padStart(3)}. ${isSkipped(l) ? '[SKIP] ' : ''}${l.text}   [${l.href}]`));
+      return;
     }
 
+    // Step 4: Approve entries one at a time until none are left (other than skipped/failed ones)
+    const approved: string[] = [];
+    const failed: string[] = [];
+    const attempted = new Set<string>();
+
+    while (true) {
+      const next = entries.find(e => !isSkipped(e) && !attempted.has(e.href));
+      if (!next) break;
+      attempted.add(next.href);
+
+      console.log(`\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
+      console.log(`[${approved.length + 1}] ${next.text}`);
+
+      try {
+        await page.goto(new URL(next.href, PENDING_URL).toString());
+        await page.waitForLoadState('load');
+
+        await page.locator('#btnApprovePunch').click({ timeout: 10000 });
+        await page.locator('#btnSubmitApprove').click({ timeout: 10000 });
+
+        const ok = await page.locator('text="Approved"').first()
+          .waitFor({ state: 'visible', timeout: 10000 }).then(() => true).catch(() => false);
+        if (ok) {
+          console.log('  ✓ Approved');
+          approved.push(next.text);
+        } else {
+          console.log('  ⚠ Could not confirm "Approved" status');
+          failed.push(next.text);
+        }
+      } catch (err) {
+        console.log(`  ✗ Failed: ${(err as Error).message.split('\n')[0]}`);
+        failed.push(next.text);
+      }
+
+      await page.goto(PENDING_URL);
+      await page.waitForLoadState('load');
+      await page.locator('#entriesDiv').waitFor({ state: 'attached', timeout: 10000 }).catch(() => {});
+      ({ total, entries } = await readList());
+    }
+
+    const skippedLeft = entries.filter(isSkipped);
     console.log(`\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
     console.log(`✓ Automation complete!`);
-    console.log(`  Approved: ${approvedCount} of ${entryCount} entries`);
+    console.log(`  Approved: ${approved.length}`);
+    console.log(`  Skipped (left pending on purpose): ${skippedLeft.length}`);
+    skippedLeft.forEach(e => console.log(`    - ${e.text}`));
+    console.log(`  Failed / unconfirmed: ${failed.length}`);
+    failed.forEach(t => console.log(`    - ${t}`));
+    console.log(`  Still pending in Acumen: ${total}`);
     console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`);
+    expect(failed, 'some entries could not be approved').toEqual([]);
   });
 });
