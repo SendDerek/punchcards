@@ -54,8 +54,9 @@ function formatDate(date: Date): string {
 
 // Helper function to parse date from MM/DD/YYYY string
 function parseDate(dateStr: string): Date {
-  const [month, day, year] = dateStr.split('/').map(Number);
-  return new Date(year, month - 1, day);
+  const m = dateStr.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!m) throw new Error(`Invalid date "${dateStr}" - expected MM/DD/YYYY`);
+  return new Date(Number(m[3]), Number(m[1]) - 1, Number(m[2]));
 }
 
 // Helper function to check for and handle announcement splash screen
@@ -101,8 +102,8 @@ async function handleAnnouncementIfPresent(page: import('@playwright/test').Page
 
 test.describe('Punch Card Submission Automation', () => {
   test('submit punch cards for employee', async ({ page }) => {
-    // Set a longer timeout for this test (10 minutes for multiple entries)
-    test.setTimeout(600000); // 10 minutes
+    // Set a longer timeout for this test (backfilling many dates takes a while)
+    test.setTimeout(30 * 60 * 1000); // 30 minutes
 
     const username = process.env.ACUMEN_EMPLOYEE_USERNAME;
     const password = process.env.ACUMEN_EMPLOYEE_PASSWORD;
@@ -170,6 +171,7 @@ test.describe('Punch Card Submission Automation', () => {
     const totalEntries = datesToProcess.length * timeSlots.length;
     let successCount = 0;
     let skippedCount = 0;
+    const blocked: string[] = [];
     let entryNumber = 0;
 
     for (let i = 0; i < datesToProcess.length; i++) {
@@ -183,13 +185,10 @@ test.describe('Punch Card Submission Automation', () => {
         entryNumber++;
         console.log(`\n  ── Entry ${entryNumber}/${totalEntries}: ${slot.checkIn} - ${slot.checkOut} ──`);
 
-        // Navigate to New Entry via hamburger menu
-        console.log('  → Opening hamburger menu...');
-        await page.locator('#menu-button').click();
-        await page.waitForTimeout(500);
-
-        console.log('  → Clicking New Entry...');
-        await page.locator('a[href="/Mobile/Entry/AddEntry"]').click();
+        // Open a fresh New Entry form directly (not via the hamburger menu, whose
+        // open/closed state is unpredictable after a skipped duplicate)
+        console.log('  → Opening New Entry form...');
+        await page.goto('https://acumen.dcisoftware.com/Mobile/Entry/AddEntry');
         await page.waitForLoadState('load');
         await page.waitForTimeout(500);
 
@@ -240,11 +239,27 @@ test.describe('Punch Card Submission Automation', () => {
         // Click Save
         console.log('    • Clicking Save...');
         await page.locator('#btnSubmitTransactionForm').click();
-        await page.waitForTimeout(500); // Wait for response
 
-        // Check for error messages before proceeding
+        // Acumen answers Save with one of: an inline error (e.g. duplicate punch),
+        // a business-rule violation popup (entry cannot be saved), or a Yes/No confirm.
         const errorElement = page.locator('#lblErrorMaxMIN');
+        const violationAlert = page.getByText(/violations and cannot be saved/);
+        const yesButton = page.getByRole('button', { name: 'Yes' });
+        // (filter to visible: the error label is always in the DOM, just hidden)
+        await errorElement.or(violationAlert).or(yesButton).filter({ visible: true }).first()
+          .waitFor({ state: 'visible', timeout: 15000 });
         const hasError = await errorElement.isVisible().catch(() => false);
+
+        if (!hasError && await violationAlert.isVisible().catch(() => false)) {
+          const rules = await page.evaluate(() => Array.from(document.querySelectorAll('table'))
+            .filter(t => /Business Rule Name/.test(t.textContent || ''))
+            .flatMap(t => Array.from(t.querySelectorAll('td')).map(td => (td.textContent || '').trim()))
+            .filter(Boolean));
+          const reason = rules.length ? [...new Set(rules)].join(', ') : 'unspecified business rule';
+          console.log(`  ✖ BLOCKED by Acumen (cannot be saved): ${reason}`);
+          blocked.push(`${formattedDate} ${slot.checkIn} - ${slot.checkOut}: ${reason}`);
+          continue; // next iteration loads a fresh form, discarding this one
+        }
 
         if (hasError) {
           const errorText = await errorElement.textContent() || 'Unknown error';
@@ -255,10 +270,7 @@ test.describe('Punch Card Submission Automation', () => {
             console.log(`    Error: ${errorText.substring(0, 100)}...`);
             skippedCount++;
 
-            // Navigate away via hamburger menu (avoids multiple Cancel button ambiguity)
-            await page.locator('#menu-button').click();
-            await page.waitForTimeout(500);
-
+            // Next iteration loads a fresh form, which discards this one
             // Continue to next time slot
             continue;
           } else {
@@ -272,7 +284,7 @@ test.describe('Punch Card Submission Automation', () => {
         // No error - proceed with confirmation
         // Click Yes on the confirmation modal
         console.log('    • Confirming submission...');
-        await page.getByRole('button', { name: 'Yes' }).click();
+        await yesButton.click();
         await page.waitForTimeout(1500); // Wait for save to complete
 
         // Check for success
@@ -290,6 +302,11 @@ test.describe('Punch Card Submission Automation', () => {
     if (skippedCount > 0) {
       console.log(`  Skipped:   ${skippedCount} (duplicates already existed)`);
     }
+    if (blocked.length > 0) {
+      console.log(`  Blocked:   ${blocked.length} (Acumen refused to save them)`);
+      blocked.forEach(b => console.log(`    - ${b}`));
+    }
     console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`);
+    expect(blocked, 'Acumen refused to save some entries').toEqual([]);
   });
 });
