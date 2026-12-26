@@ -4,12 +4,16 @@ import * as dotenv from 'dotenv';
 dotenv.config();
 
 /**
- * READ-ONLY DIAGNOSTIC — never clicks Save, never submits anything.
+ * DIAGNOSTIC — clicks Save but never confirms, so nothing is submitted.
  *
  * Purpose: log in as the employee, open the New Entry form, fill the client,
  * date and BOTH time slots exactly the way submit-punchcards.spec.ts does,
  * then read back what the time widgets actually stored. This shows whether
  * the "6:30 AM / 3:30 PM" values are being committed correctly or mangled.
+ *
+ * It then clicks Save and logs Acumen's response (visible buttons, modal text,
+ * business-rule violation table) before the Yes/confirm step, and pauses. It
+ * never clicks Yes; the entry is only saved if you confirm it by hand.
  *
  * Run it headed so you can watch:
  *   npx playwright test diagnose-entry.spec.ts --project=chromium --headed
