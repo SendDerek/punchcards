@@ -5,7 +5,7 @@ import * as dotenv from 'dotenv';
 dotenv.config();
 
 // Helper function to check for and handle announcement splash screen
-async function handleAnnouncementIfPresent(page: import('@playwright/test').Page): Promise<void> {
+async function handleAnnouncementIfPresent(page: import('@playwright/test').Page): Promise<boolean> {
   // Check if the OK button exists (indicates an announcement is present)
   const okButton = page.locator('#btnACK');
   const isAnnouncementPresent = await okButton.isVisible({ timeout: 2000 }).catch(() => false);
@@ -38,11 +38,15 @@ async function handleAnnouncementIfPresent(page: import('@playwright/test').Page
 
     console.log('╚══════════════════════════════════════════════════════════════════╝\n');
 
-    // Click OK to dismiss the announcement
-    await okButton.click();
-    await page.waitForTimeout(500);
+    // Click OK to dismiss the announcement, then wait for it to actually close
+    // (it fades out, and would otherwise be seen again as a "new" announcement)
+    const clicked = await okButton.click({ timeout: 5000 }).then(() => true).catch(() => false);
+    await okButton.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+    if (!clicked) return false;
     console.log('✓ Announcement acknowledged');
+    return true;
   }
+  return false;
 }
 
 test.describe('Punch Card Approval Automation', () => {
@@ -77,25 +81,20 @@ test.describe('Punch Card Approval Automation', () => {
       await multiLogin.getByRole('button', { name: 'Continue' }).click();
     }
 
-    // Wait for successful login
-    await page.waitForURL(/.*\/Mobile\/MobileHome/, { timeout: 10000 });
+    // Wait until we've left the login page
+    await page.waitForURL(url => /\/Mobile\/MobileHome/i.test(url.pathname) && !/\/Login/i.test(url.pathname),
+      { timeout: 15000 });
 
-    // Check for and handle any system announcements
-    await handleAnnouncementIfPresent(page);
-
-    await expect(page.locator('#newsPosts')).toBeVisible({ timeout: 5000 });
+    // Acumen can stack several announcement / news-post popups after login; dismiss them all
+    for (let i = 0; i < 5 && await handleAnnouncementIfPresent(page); i++) { /* keep dismissing */ }
     console.log('✓ Login successful!');
 
-    // Step 2: Navigate to Pending Entries via hamburger menu
-    console.log('\nOpening hamburger menu...');
-    const hamburgerMenu = page.locator('#menu-button');
-    await hamburgerMenu.click();
-    await page.waitForTimeout(500); // Wait for menu animation
-
-    console.log('Clicking Pending Entries...');
-    await page.locator('a[href="/Mobile/Entry/PendingEntries"]').click();
+    // Step 2: Go straight to Pending Entries (no menu, so a leftover popup can't block it)
+    console.log('\nOpening Pending Entries...');
+    await page.goto('https://acumen.dcisoftware.com/Mobile/Entry/PendingEntries');
     await page.waitForLoadState('load');
-    await page.waitForTimeout(500); // Brief pause for list to load
+    await expect(page, 'should still be signed in').toHaveURL(/\/Mobile\/Entry\/PendingEntries/);
+    await expect(page.getByText(/Pending Entries/).first()).toBeVisible({ timeout: 10000 });
     console.log('✓ Navigated to Pending Entries');
 
     // Step 3: Read the pending list. The mobile list only renders ~30 entries at a
